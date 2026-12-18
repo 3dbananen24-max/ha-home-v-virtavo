@@ -1458,6 +1458,7 @@ class HomeVCoordinator:
                         keyframe_data = bytearray()
                         if jpeg:
                             self._latest_image = jpeg
+                            _LOGGER.debug("Snapshot updated (%d bytes)", len(jpeg))
                             self._fire_update()
 
                     del frame_groups[frame.frame_index]

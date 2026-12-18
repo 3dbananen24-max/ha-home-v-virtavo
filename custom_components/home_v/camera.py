@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
+import time
 from typing import Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
@@ -57,6 +59,8 @@ class HomeVCamera(Camera):
             "model": "ipc365 Battery Camera",
         }
         self._unsub_update: Any = None
+        self._last_grab: float = 0.0
+        self._last_grab_image: bytes | None = None
 
     async def async_added_to_hass(self) -> None:
         """Register update callback when entity is added."""
@@ -101,8 +105,44 @@ class HomeVCamera(Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return the latest camera image (JPEG snapshot)."""
-        return self._coordinator.latest_image
+        """Return the latest camera image (JPEG snapshot).
+
+        Falls back to grabbing a frame from the local MPEG-TS stream
+        (always H264 from our own muxer) when no snapshot is available.
+        """
+        image = self._coordinator.latest_image
+        if image:
+            return image
+        now = time.monotonic()
+        if self._last_grab and now - self._last_grab < 5 and self._last_grab_image:
+            return self._last_grab_image
+        port = self._coordinator.stream_port
+        if not port:
+            return None
+        self._last_grab = now
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", f"tcp://127.0.0.1:{port}",
+                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg",
+                "-q:v", "5", "pipe:1",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=15)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                _LOGGER.warning("Snapshot from stream timed out")
+                return self._last_grab_image
+            if out:
+                self._last_grab_image = out
+                return out
+            _LOGGER.warning("Snapshot from stream failed: %s", err.decode(errors="ignore")[-300:])
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.warning("Snapshot from stream error: %s", e)
+        return self._last_grab_image
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
