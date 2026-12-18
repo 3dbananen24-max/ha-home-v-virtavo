@@ -330,7 +330,10 @@ class HomeVCoordinator:
             return
 
         audio_r, audio_w = os.pipe()
+        os.set_blocking(audio_w, False)
         self._audio_write_fd = audio_w
+        self._last_real_audio = 0.0
+        self._last_silence = time.monotonic()
         ffmpeg_codec = "hevc" if codec == "hevc" else "h264"
 
         cmd = [
@@ -446,8 +449,32 @@ class HomeVCoordinator:
         except Exception as e:
             _LOGGER.debug("ffmpeg reader stopped: %s", e)
 
+    def _feed_silence_if_needed(self) -> None:
+        """Keep the audio input flowing when the camera sends no audio.
+
+        ffmpeg muxes video + audio; without audio packets it stalls,
+        stops reading video and the whole stream freezes. If no real
+        audio arrived for 1 s, write wall-clock-paced µ-law silence.
+        """
+        if self._audio_write_fd < 0:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_real_audio", 0.0) < 1.0:
+            self._last_silence = now
+            return
+        last = getattr(self, "_last_silence", 0.0) or now
+        n = int((now - last) * 8000)
+        if n <= 0:
+            return
+        self._last_silence = now
+        try:
+            os.write(self._audio_write_fd, b"\xff" * min(n, 16000))
+        except (BlockingIOError, BrokenPipeError, OSError):
+            pass
+
     def _feed_video(self, data: bytes) -> None:
         """Write video frame data (H264/H265 NALs) to ffmpeg stdin."""
+        self._feed_silence_if_needed()
         if self._ffmpeg_proc and self._ffmpeg_proc.stdin:
             try:
                 self._ffmpeg_proc.stdin.write(data)
@@ -458,9 +485,10 @@ class HomeVCoordinator:
     def _feed_audio(self, data: bytes) -> None:
         """Write G.711 µ-law audio data to ffmpeg audio input."""
         if self._audio_write_fd >= 0:
+            self._last_real_audio = time.monotonic()
             try:
                 os.write(self._audio_write_fd, data)
-            except (BrokenPipeError, OSError):
+            except (BlockingIOError, BrokenPipeError, OSError):
                 pass
 
     # ------------------------------------------------------------------
