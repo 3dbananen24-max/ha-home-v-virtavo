@@ -1,0 +1,7 @@
+__pycache__/
+jadx*/
+record*/
+*.h26*
+*.apk
+fcm_credentials.json
+/*.py

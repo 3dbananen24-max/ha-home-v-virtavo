@@ -1,0 +1,11 @@
+{
+  "domain": "home_v",
+  "name": "Home V / Virtavo",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/3dbananen24-max/ha-home-v-virtavo",
+  "iot_class": "cloud_push",
+  "requirements": ["pycryptodome>=3.19.0"],
+  "version": "0.2.0"
+}

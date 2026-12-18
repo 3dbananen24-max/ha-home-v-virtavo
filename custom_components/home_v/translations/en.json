@@ -1,0 +1,31 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Home V / Virtavo Account",
+        "description": "Enter your ipc365 account credentials.",
+        "data": {
+          "account": "Account (e.g. #virtavo#user@example.com)",
+          "password": "Password",
+          "session_token": "Session token (optional, for phone coexistence)"
+        }
+      },
+      "select_camera": {
+        "title": "Select Camera",
+        "description": "Choose the camera to add.",
+        "data": {
+          "camera": "Camera"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to ipc365 server",
+      "invalid_auth": "Invalid account or password",
+      "no_devices": "No cameras found on this account",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "This camera is already configured"
+    }
+  }
+}

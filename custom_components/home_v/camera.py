@@ -1,0 +1,115 @@
+"""Camera platform for Home V / Virtavo integration."""
+
+from __future__ import annotations
+
+import logging
+import socket
+from typing import Any
+
+from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import CONF_DEVICE_UUID, DOMAIN
+from .coordinator import HomeVCoordinator
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _get_stream_host() -> str:
+    """Return a hostname/IP reachable from other containers.
+
+    Uses socket.gethostname() which, in Docker, returns the container hostname
+    (resolvable via Docker DNS from other containers on the same network).
+    On bare-metal installs it returns the machine hostname (usually LAN-resolvable).
+    """
+    return socket.gethostname()
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up Home V camera from a config entry."""
+    coordinator: HomeVCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([HomeVCamera(coordinator, entry)])
+
+
+class HomeVCamera(Camera):
+    """Representation of a Virtavo / Home V camera."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Camera"
+    _attr_supported_features = CameraEntityFeature.STREAM
+
+    def __init__(self, coordinator: HomeVCoordinator, entry: ConfigEntry) -> None:
+        """Initialize the camera."""
+        super().__init__()
+        self._coordinator = coordinator
+        self._entry = entry
+        self._attr_unique_id = f"{coordinator.device_uuid}_camera"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, coordinator.device_uuid)},
+            "name": f"Virtavo {coordinator.device_uuid}",
+            "manufacturer": "Virtavo / Home V",
+            "model": "ipc365 Battery Camera",
+        }
+        self._unsub_update: Any = None
+
+    async def async_added_to_hass(self) -> None:
+        """Register update callback when entity is added."""
+        self._unsub_update = self._coordinator.register_update_callback(
+            self._handle_coordinator_update
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister callback when entity is removed."""
+        if self._unsub_update:
+            self._unsub_update()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Return True if the camera is available."""
+        return self._coordinator.available
+
+    @property
+    def is_streaming(self) -> bool:
+        """Return True if the camera is actively streaming."""
+        return self._coordinator.camera_awake
+
+    async def stream_source(self) -> str | None:
+        """Return MPEG-TS stream URL for HA stream / Frigate."""
+        port = self._coordinator.stream_port
+        if not port:
+            return None
+        # Use hostname so Docker DNS resolves it from other containers
+        host = _get_stream_host()
+        return f"tcp://{host}:{port}"
+
+    @property
+    def motion_detection_enabled(self) -> bool:
+        """Return True — motion detection is always enabled."""
+        return True
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        """Return the latest camera image (JPEG snapshot)."""
+        return self._coordinator.latest_image
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return extra state attributes."""
+        attrs: dict[str, Any] = {}
+        if self._coordinator.motion_type:
+            attrs["motion_type"] = self._coordinator.motion_type
+        if self._coordinator.device_id:
+            attrs["device_id"] = self._coordinator.device_id
+        return attrs
