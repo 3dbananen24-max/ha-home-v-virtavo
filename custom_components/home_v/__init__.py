@@ -22,6 +22,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = HomeVCoordinator(hass, dict(entry.data))
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
+    def _persist(values: dict) -> None:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, **values})
+
+    coordinator.set_persist_callback(_persist)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await coordinator.async_start()
 

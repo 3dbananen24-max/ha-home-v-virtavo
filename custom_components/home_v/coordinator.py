@@ -134,6 +134,14 @@ class HomeVCoordinator:
         self._dec_calibrated = False
         self._dec_calib_tries = 0
 
+        # Lens-2 search: extra VIDEO_REQ found by trying variants (persisted)
+        extra = config.get("extra_video_req")
+        self._extra_video_req: list[int] | None = list(extra) if extra else None
+        self._lens_search_requested = False
+        self._search_collect = False
+        self._search_seen: set = set()
+        self._persist_cb: Callable[[dict], None] | None = None
+
     @property
     def available(self) -> bool:
         return self._available
@@ -225,6 +233,27 @@ class HomeVCoordinator:
         if enabled:
             self._wake_event.set()
         self._fire_update()
+
+    def set_persist_callback(self, cb: Callable[[dict], None]) -> None:
+        """Callback (run in the HA loop) that stores values in the config entry."""
+        self._persist_cb = cb
+
+    def search_lens2(self) -> None:
+        """Try video-request variants until a second picture stream shows up."""
+        self._lens_search_requested = True
+        self._wake_event.set()
+        _LOGGER.info("Lens-2 search requested for %s", self._device_uuid)
+
+    def _notify(self, message: str) -> None:
+        """Show a persistent notification in Home Assistant."""
+        if self.hass.loop.is_closed():
+            return
+        from homeassistant.components import persistent_notification
+
+        self.hass.loop.call_soon_threadsafe(
+            persistent_notification.async_create, self.hass, message,
+            "Virtavo: Linse 2 suchen", f"home_v_lens2_{self._device_uuid}",
+        )
 
     def wake_camera(self) -> None:
         """Trigger a manual camera wake (same as motion detection)."""
@@ -411,6 +440,16 @@ class HomeVCoordinator:
         relay_reconnect_count = 0
         last_always_on_wake = 0.0
 
+        def _send_video_req(words: list[int]) -> None:
+            body = struct.pack("<11I", *(list(words) + [0] * 11)[:11])
+            fb = build_fwd_payload(dev, uid, 0x2C, Cmd.INNER_VIDEO_REQ, body)
+            try:
+                relay_sock.sendall(build_packet(Cmd.P2P_RELAY_FWD, tag, fb))
+            except Exception:  # noqa: BLE001
+                pass
+
+        search: dict | None = None
+
         def _send_p2p_setup() -> dict:
             nonlocal p2p
             p2p = protocol.send_p2p_setup(relay_sock)
@@ -484,6 +523,10 @@ class HomeVCoordinator:
             pkt2 = build_packet(Cmd.P2P_RELAY_FWD, tag, fwd_body2)
             relay_sock.sendall(pkt2)
             p2p["video_req_sent"] = 2
+
+            # Extra request found by the lens-2 search
+            if self._extra_video_req:
+                _send_video_req(self._extra_video_req)
 
             # Start UDP thread
             with stream_active_lock:
@@ -663,6 +706,63 @@ class HomeVCoordinator:
                         self._camera_awake = False
                         self._fire_update()
                         last_always_on_wake = now
+
+                # Lens-2 search (one variant every 8 s while streaming)
+                if search is None and self._lens_search_requested and watch_state == self._W_STREAMING:
+                    self._lens_search_requested = False
+                    search = {"i": -1, "t": now, "base": set(), "cands": []}
+                    self._search_seen = set()
+                    self._search_collect = True
+                    self._notify("Suche läuft … das dauert etwa 2–3 Minuten. Die Kamera kann dabei kurz ruckeln.")
+                if search is not None:
+                    if watch_state != self._W_STREAMING:
+                        search["t"] = now  # pause while reconnecting
+                    elif now - search["t"] >= 8:
+                        seen = set(self._search_seen)
+                        if search["i"] < 0:
+                            search["base"] = seen
+                            _LOGGER.info("Lens-2 search baseline: %s", sorted(seen))
+                        else:
+                            words = self._LENS2_VARIANTS[search["i"]]
+                            new = seen - search["base"]
+                            both = bool(seen & search["base"])
+                            _LOGGER.info("Lens-2 search variant %s: new=%s old_still_there=%s",
+                                         words[:3], sorted(new), both)
+                            new_hdr = {k for k in new if k.startswith("c")}
+                            if new_hdr and both:
+                                self._extra_video_req = list(words)
+                                self._lens_checked = False
+                                if self._persist_cb and not self.hass.loop.is_closed():
+                                    self.hass.loop.call_soon_threadsafe(
+                                        self._persist_cb, {"extra_video_req": list(words)})
+                                self._notify(
+                                    f"Gefunden! Mit der Anfrage {words[:3]} schickt die Kamera ein zweites Bild. "
+                                    "Der Stream startet neu; danach erscheint die Kamera „Linse 2“.")
+                                search = None
+                                self._search_collect = False
+                                _end_streaming()
+                                last_always_on_wake = 0.0
+                                continue
+                            if new:
+                                search["cands"].append((words[:3], sorted(new)))
+                        if search is not None:
+                            search["i"] += 1
+                            if search["i"] >= len(self._LENS2_VARIANTS):
+                                self._search_collect = False
+                                msg = "Keine Variante hat ein zweites, gleichzeitiges Bild gebracht."
+                                if search["cands"]:
+                                    msg += " Bei diesen Anfragen hat die Kamera aber auf ein anderes Bild umgeschaltet: " + \
+                                        "; ".join(f"{w} → {n}" for w, n in search["cands"])
+                                _LOGGER.info("Lens-2 search finished: %s", msg)
+                                self._notify(msg)
+                                search = None
+                                # Back to the normal stream
+                                _end_streaming()
+                                last_always_on_wake = 0.0
+                            else:
+                                _send_video_req(self._LENS2_VARIANTS[search["i"]])
+                                self._search_seen = set()
+                                search["t"] = now
 
                 # Always-on: keep the stream alive / re-wake when idle
                 # (at most every 10 s, so a camera that does not answer is not hammered)
@@ -968,6 +1068,15 @@ class HomeVCoordinator:
     # hdr: "sei" = clear header size from the SEI, 0 = no clear header
     # len: "sei" = encrypted length from the SEI, "full" = whole NAL
     # p: "dec" = P-frames are decrypted too, "none" = only IDR frames
+    # VIDEO_REQ payload variants (11 little-endian u32) tried by the lens-2 search.
+    # The integration normally sends [9] and [0x12]; the guesses vary a
+    # channel / stream word after the request type.
+    _LENS2_VARIANTS = [
+        [9, 1], [0x12, 1], [9, 0, 1], [0x12, 0, 1], [9, 1, 1], [0x12, 1, 1],
+        [9, 2], [0x12, 2], [9, 3], [0x12, 3], [9, 0, 0, 1], [0x12, 0, 0, 1],
+        [0x13], [0x13, 1], [0x11], [0x11, 1], [10, 1], [0x14, 1],
+    ]
+
     _DEFAULT_DEC_VARIANT = {"base": 0, "hdr": "sei", "len": "sei", "p": "dec"}
 
     def _find_sei(self, frame_data, nals, h265: bool, st: dict) -> dict | None:
@@ -1238,7 +1347,7 @@ class HomeVCoordinator:
                             audio_frame_groups.clear()
                         continue
 
-                    gkey = (frame.conn_id, frame.frame_index)
+                    gkey = (frame.conn_id, bytes(frame.frame_type_raw[1:4]), frame.frame_index)
                     frame_groups[gkey][frame.frag_index] = frame
                     frags = frame_groups[gkey]
                     if len(frags) < frame.frag_total:
@@ -1256,6 +1365,8 @@ class HomeVCoordinator:
                             frame_data.extend(frags[fi].payload)
 
                     hdr = b"\x00" * 8 + struct.pack("<I", frame.conn_id) + frame.frame_type_raw
+                    if self._search_collect:
+                        self._search_seen.add(f"c{frame.conn_id}/{bytes(frame.frame_type_raw[1:4]).hex()}")
                     lens = self._lens_of(hdr)
                     st = lens_state[lens]
                     codec = st["codec"]
@@ -1303,6 +1414,9 @@ class HomeVCoordinator:
                             if nal_t == 7 and not param_set:
                                 param_set = "h264:" + bytes(frame_data[nal_off + sc_len:nal_off + sc_len + 12]).hex()
                         nals.append((nal_off, sc_len, nal_t, is_h265_frame))
+
+                    if self._search_collect and param_set:
+                        self._search_seen.add(param_set[:30])
 
                     # Learn which header byte (if any) separates two lenses
                     if learn is not None:

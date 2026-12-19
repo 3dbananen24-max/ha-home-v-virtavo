@@ -23,7 +23,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up Home V wake button from a config entry."""
     coordinator: HomeVCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([HomeVWakeButton(coordinator, entry)])
+    async_add_entities([HomeVWakeButton(coordinator, entry), HomeVSearchLens2Button(coordinator, entry)])
 
 
 class HomeVWakeButton(ButtonEntity):
@@ -70,3 +70,19 @@ class HomeVWakeButton(ButtonEntity):
     async def async_press(self) -> None:
         """Handle the button press — wake the camera."""
         await self.hass.async_add_executor_job(self._coordinator.wake_camera)
+
+
+class HomeVSearchLens2Button(HomeVWakeButton):
+    """Button that tries video-request variants to find a second lens."""
+
+    _attr_name = "Linse 2 suchen"
+    _attr_icon = "mdi:camera-switch"
+
+    def __init__(self, coordinator: HomeVCoordinator, entry: ConfigEntry) -> None:
+        """Initialize the search button."""
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{coordinator.device_uuid}_search_lens2"
+
+    async def async_press(self) -> None:
+        """Start the lens-2 search."""
+        await self.hass.async_add_executor_job(self._coordinator.search_lens2)
