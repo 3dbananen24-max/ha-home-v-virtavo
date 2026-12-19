@@ -12,7 +12,7 @@ from .coordinator import HomeVCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ["camera", "binary_sensor", "button", "sensor", "number", "switch"]
+PLATFORMS = ["camera", "binary_sensor", "button", "sensor", "number", "switch", "select"]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

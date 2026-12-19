@@ -13,6 +13,8 @@
 >   Im Log steht dazu eine Zeile „Lens check …“.
 > - **Linse 2 suchen:** Ein Knopf, der verschiedene Video-Anfragen an die Kamera ausprobiert, bis ein zweites Bild gleichzeitig kommt.
 >   Was dabei herauskommt, steht als Benachrichtigung in Home Assistant. Eine gefundene Anfrage wird gespeichert.
+> - **Kameras, die zwischen zwei Linsen umschalten:** Die Suche vergleicht nach jeder Anfrage das Bild.
+>   So findet sie die Anfragen, die auf die andere Linse umschalten. Gewechselt wird dann mit der Auswahl **Aktive Linse**.
 > - **H.264-Kameras:** Normale Bilder wurden für H.265-Schlüsselbilder gehalten.
 >   Dadurch klappten Entschlüsselung und Standbild nicht. Das ist behoben.
 

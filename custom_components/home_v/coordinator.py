@@ -141,6 +141,12 @@ class HomeVCoordinator:
         self._search_collect = False
         self._search_seen: set = set()
         self._persist_cb: Callable[[dict], None] | None = None
+        # Lens switching (one picture stream, the camera switches lenses):
+        # request that switches to lens 1 / lens 2, found by the search
+        reqs = config.get("lens_requests") or {}
+        self._lens_requests: dict[int, list[int]] = {int(k): list(v) for k, v in reqs.items()}
+        self._active_lens: int = int(config.get("active_lens", 0))
+        self._lens_switch_pending = False
 
     @property
     def available(self) -> bool:
@@ -237,6 +243,26 @@ class HomeVCoordinator:
     def set_persist_callback(self, cb: Callable[[dict], None]) -> None:
         """Callback (run in the HA loop) that stores values in the config entry."""
         self._persist_cb = cb
+
+    @property
+    def lens_options(self) -> list[int]:
+        """Lenses that can be switched to (indexes into lens_requests)."""
+        return sorted(self._lens_requests)
+
+    @property
+    def active_lens(self) -> int:
+        return self._active_lens
+
+    def set_active_lens(self, lens: int) -> None:
+        """Switch the picture to another lens (needs a found request)."""
+        if lens not in self._lens_requests:
+            return
+        self._active_lens = lens
+        self._lens_switch_pending = True
+        if self._persist_cb and not self.hass.loop.is_closed():
+            self.hass.loop.call_soon_threadsafe(self._persist_cb, {"active_lens": lens})
+        self._wake_event.set()
+        self._fire_update()
 
     def search_lens2(self) -> None:
         """Try video-request variants until a second picture stream shows up."""
@@ -527,6 +553,8 @@ class HomeVCoordinator:
             # Extra request found by the lens-2 search
             if self._extra_video_req:
                 _send_video_req(self._extra_video_req)
+            if self._active_lens in self._lens_requests:
+                _send_video_req(self._lens_requests[self._active_lens])
 
             # Start UDP thread
             with stream_active_lock:
@@ -707,10 +735,19 @@ class HomeVCoordinator:
                         self._fire_update()
                         last_always_on_wake = now
 
+                # Lens switch requested via the "Aktive Linse" select
+                if self._lens_switch_pending and watch_state == self._W_STREAMING:
+                    self._lens_switch_pending = False
+                    req = self._lens_requests.get(self._active_lens)
+                    if req:
+                        _send_video_req(req)
+                        _LOGGER.info("Switched to lens %d (request %s)", self._active_lens + 1, req[:3])
+
                 # Lens-2 search (one variant every 8 s while streaming)
                 if search is None and self._lens_search_requested and watch_state == self._W_STREAMING:
                     self._lens_search_requested = False
-                    search = {"i": -1, "t": now, "base": set(), "cands": []}
+                    search = {"i": -1, "t": now, "base": set(), "cands": [],
+                              "views": [], "cur": 0, "to_view": {}}
                     self._search_seen = set()
                     self._search_collect = True
                     self._notify("Suche läuft … das dauert etwa 2–3 Minuten. Die Kamera kann dabei kurz ruckeln.")
@@ -719,8 +756,10 @@ class HomeVCoordinator:
                         search["t"] = now  # pause while reconnecting
                     elif now - search["t"] >= 8:
                         seen = set(self._search_seen)
+                        vec = self._view_vec()
                         if search["i"] < 0:
                             search["base"] = seen
+                            search["views"] = [vec] if vec else []
                             _LOGGER.info("Lens-2 search baseline: %s", sorted(seen))
                         else:
                             words = self._LENS2_VARIANTS[search["i"]]
@@ -728,6 +767,19 @@ class HomeVCoordinator:
                             both = bool(seen & search["base"])
                             _LOGGER.info("Lens-2 search variant %s: new=%s old_still_there=%s",
                                          words[:3], sorted(new), both)
+                            # Did the picture switch to another view?
+                            if vec and search["views"]:
+                                d_cur = self._view_dist(vec, search["views"][search["cur"]])
+                                if d_cur > self._VIEW_CHANGE:
+                                    dists = [self._view_dist(vec, v) for v in search["views"]]
+                                    best_i = min(range(len(dists)), key=lambda k: dists[k])
+                                    if dists[best_i] > self._VIEW_CHANGE:
+                                        search["views"].append(vec)
+                                        best_i = len(search["views"]) - 1
+                                    search["cur"] = best_i
+                                    search["to_view"].setdefault(best_i, list(words))
+                                _LOGGER.info("Lens-2 search variant %s: picture difference %.0f -> view %d",
+                                             words[:3], d_cur, search["cur"] + 1)
                             new_hdr = {k for k in new if k.startswith("c")}
                             if new_hdr and both:
                                 self._extra_video_req = list(words)
@@ -749,7 +801,31 @@ class HomeVCoordinator:
                             search["i"] += 1
                             if search["i"] >= len(self._LENS2_VARIANTS):
                                 self._search_collect = False
-                                msg = "Keine Variante hat ein zweites, gleichzeitiges Bild gebracht."
+                                to_view = search["to_view"]
+                                if len(search["views"]) >= 2 and to_view:
+                                    # A view seen at the start but never switched back to
+                                    # gets the plain stream request (what started it)
+                                    for k in range(len(search["views"])):
+                                        to_view.setdefault(k, [9])
+                                    self._lens_requests = {k: v for k, v in to_view.items() if k < 2}
+                                    self._active_lens = search["cur"] if search["cur"] < 2 else 0
+                                    if self._persist_cb and not self.hass.loop.is_closed():
+                                        self.hass.loop.call_soon_threadsafe(self._persist_cb, {
+                                            "lens_requests": {str(k): v for k, v in self._lens_requests.items()},
+                                            "active_lens": self._active_lens,
+                                        })
+                                    msg = ("Gefunden! Die Kamera schaltet zwischen den Linsen um "
+                                           f"(Linse 1 = Bild beim Start der Suche: Anfrage {self._lens_requests.get(0, [])[:3]}, "
+                                           f"Linse 2: Anfrage {self._lens_requests.get(1, [])[:3]}). "
+                                           "Umschalten geht jetzt mit der Auswahl „Aktive Linse“.")
+                                    _LOGGER.info("Lens-2 search finished: %s", msg)
+                                    self._notify(msg)
+                                    self._fire_update()
+                                    search = None
+                                    _end_streaming()
+                                    last_always_on_wake = 0.0
+                                    continue
+                                msg = "Keine Variante hat ein zweites Bild oder eine andere Linse gebracht."
                                 if search["cands"]:
                                     msg += " Bei diesen Anfragen hat die Kamera aber auf ein anderes Bild umgeschaltet: " + \
                                         "; ".join(f"{w} → {n}" for w, n in search["cands"])
@@ -1071,6 +1147,8 @@ class HomeVCoordinator:
     # VIDEO_REQ payload variants (11 little-endian u32) tried by the lens-2 search.
     # The integration normally sends [9] and [0x12]; the guesses vary a
     # channel / stream word after the request type.
+    _VIEW_CHANGE = 20.0  # mean gray difference that counts as another view
+
     _LENS2_VARIANTS = [
         [9, 1], [0x12, 1], [9, 0, 1], [0x12, 0, 1], [9, 1, 1], [0x12, 1, 1],
         [9, 2], [0x12, 2], [9, 3], [0x12, 3], [9, 0, 0, 1], [0x12, 0, 0, 1],
@@ -1128,6 +1206,29 @@ class HomeVCoordinator:
                 header_size_raw=hdr, extra_stride=sei["extra_stride"],
             )
             return
+
+    def _view_vec(self) -> bytes | None:
+        """Tiny grayscale version (32x18) of the current lens-1 snapshot."""
+        img = self._outputs[0].latest_image
+        if not img:
+            return None
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+                 "-vf", "scale=32:18,format=gray", "-f", "rawvideo", "pipe:1"],
+                input=img, capture_output=True, timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        return proc.stdout if len(proc.stdout) == 32 * 18 else None
+
+    @staticmethod
+    def _view_dist(a: bytes | None, b: bytes | None) -> float:
+        if not a or not b:
+            return 0.0
+        # ignore the top rows (timestamp overlay)
+        a, b = a[32 * 3:], b[32 * 3:]
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
 
     @staticmethod
     def _score(data: bytes, codec: str, nframes: int) -> tuple[int, float, int]:
