@@ -1049,6 +1049,7 @@ class HomeVCoordinator:
         # frames of two lenses never get mixed into one stream.
         learn: list[tuple[bytes, bool, str]] | None = None if self._lens_checked else []
         learn_keys = 0
+        diag_left = 8
 
         try:
             while getattr(self, "_stream_active", False):
@@ -1174,6 +1175,16 @@ class HomeVCoordinator:
                             learn = None
                         continue
 
+                    # Diagnostics: describe the first frames of each session
+                    diag = None
+                    if diag_left > 0 and (is_keyframe or diag_left < 6):
+                        diag_left -= 1
+                        bounds = [o for o, _, _, _ in nals] + [len(frame_data)]
+                        diag = {
+                            "nals": [f"{t}:{bounds[k + 1] - o}" for k, (o, _, t, _) in enumerate(nals)],
+                            "sei": None, "dec": None, "before": "", "after": "",
+                        }
+
                     # DES decryption
                     if do_decrypt and len(frame_data) > 0x10 and nals:
                         sei_params = None
@@ -1207,6 +1218,8 @@ class HomeVCoordinator:
                                             "total_enc_len": buf_3f << 6,
                                         }
                                         st["sei"] = sei_params
+                                if diag is not None:
+                                    diag["sei"] = bytes(frame_data[sei_type_off:sei_type_off + 6]).hex()
                                 break
                         if sei_params is None:
                             sei_params = st["sei"]
@@ -1224,12 +1237,23 @@ class HomeVCoordinator:
                                     )
                                     nal_len = len(frame_data) - nal_off
                                     total_length = min(sei_params["total_enc_len"], nal_len)
+                                    if diag is not None:
+                                        diag["before"] = bytes(frame_data[nal_off:nal_off + 20]).hex()
                                     decrypt_slice_oneblock(
                                         frame_data, nal_off, total_length, primes, des_subkeys,
                                         header_size_raw=header_size,
                                         extra_stride=sei_params["extra_stride"],
                                     )
+                                    if diag is not None:
+                                        diag["after"] = bytes(frame_data[nal_off:nal_off + 20]).hex()
+                                        diag["dec"] = {"t": nal_t, "len": total_length, "hdr": header_size, **sei_params}
                                     break
+                    if diag is not None:
+                        _LOGGER.info(
+                            "Frame diag lens %d key=%s conn=%d idx=%d frags=%d nals=%s sei=%s dec=%s before=%s after=%s",
+                            lens + 1, is_keyframe, frame.conn_id, frame.frame_index, frame.frag_total,
+                            diag["nals"], diag["sei"], diag["dec"], diag["before"], diag["after"],
+                        )
 
                     out = self._outputs[lens]
 
