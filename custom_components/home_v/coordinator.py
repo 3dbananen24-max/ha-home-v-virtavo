@@ -129,6 +129,10 @@ class HomeVCoordinator:
         self._lens_pos: int | None = None
         self._lens_values: list[int] = []
         self._lens_checked = False  # lens check done once per HA run
+        # Decryption layout, found by testing variants on the first keyframe
+        self._dec_variant: dict = dict(self._DEFAULT_DEC_VARIANT)
+        self._dec_calibrated = False
+        self._dec_calib_tries = 0
 
     @property
     def available(self) -> bool:
@@ -957,6 +961,139 @@ class HomeVCoordinator:
         pass
 
     # ------------------------------------------------------------------
+    # Decryption (+ self-calibration of the encrypted-block layout)
+    # ------------------------------------------------------------------
+
+    # base: 0 = from the start code, 1 = after the start code, 2 = after the NAL header
+    # hdr: "sei" = clear header size from the SEI, 0 = no clear header
+    # len: "sei" = encrypted length from the SEI, "full" = whole NAL
+    # p: "dec" = P-frames are decrypted too, "none" = only IDR frames
+    _DEFAULT_DEC_VARIANT = {"base": 0, "hdr": "sei", "len": "sei", "p": "dec"}
+
+    def _find_sei(self, frame_data, nals, h265: bool, st: dict) -> dict | None:
+        """Read the 'PT' SEI with the encryption parameters (cached per lens)."""
+        nal_hdr_size = 2 if h265 else 1
+        sei_nal_type = 39 if h265 else 6
+        for nal_off, nal_sc, nal_t, _ in nals:
+            if nal_t != sei_nal_type:
+                continue
+            b = nal_off + nal_sc + nal_hdr_size
+            if (b + 0x40 <= len(frame_data) and frame_data[b] == 0xF0
+                    and frame_data[b + 1] >= 0x40 and bytes(frame_data[b + 2:b + 4]) == b"PT"):
+                dword_3a = struct.unpack("<I", bytes(frame_data[b + 0x3A:b + 0x3E]))[0]
+                st["sei"] = {
+                    "header_size_idr": frame_data[b + 0x3E] * 8,
+                    "header_size_non_idr": (dword_3a & 0x3F) << 3,
+                    "extra_stride": (dword_3a >> 3) & 0xFFF8,
+                    "total_enc_len": frame_data[b + 0x3F] << 6,
+                }
+            break
+        return st["sei"]
+
+    @staticmethod
+    def _decrypt(frame_data, nals, sei: dict, h265: bool, v: dict, primes, des_subkeys) -> None:
+        """Decrypt the first slice NAL of a frame in place, using layout v."""
+        if v.get("none"):
+            return
+        slice_types = set(range(0, 22)) if h265 else {1, 5}
+        for k, (nal_off, nal_sc, nal_t, _) in enumerate(nals):
+            if nal_t not in slice_types:
+                continue
+            is_idr = (nal_t in (19, 20)) if h265 else (nal_t == 5)
+            if not is_idr and v.get("p") == "none":
+                return
+            nal_end = nals[k + 1][0] if k + 1 < len(nals) else len(frame_data)
+            base = nal_off
+            if v.get("base") == 1:
+                base += nal_sc
+            elif v.get("base") == 2:
+                base += nal_sc + (2 if h265 else 1)
+            nal_len = (len(frame_data) if v.get("base", 0) == 0 else nal_end) - base
+            length = nal_len if v.get("len") == "full" else min(sei["total_enc_len"], nal_len)
+            if v.get("hdr", "sei") == "sei":
+                hdr = sei["header_size_idr"] if is_idr else sei["header_size_non_idr"]
+            else:
+                hdr = 0
+            decrypt_slice_oneblock(
+                frame_data, base, length, primes, des_subkeys,
+                header_size_raw=hdr, extra_stride=sei["extra_stride"],
+            )
+            return
+
+    @staticmethod
+    def _score(data: bytes, codec: str, nframes: int) -> tuple[int, float, int]:
+        """Decode up to nframes; return (frames decoded, stddev of last frame, error lines)."""
+        w, h = 64, 36
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", codec, "-i", "pipe:0",
+                 "-frames:v", str(nframes), "-vf", f"scale={w}:{h},format=gray",
+                 "-f", "rawvideo", "pipe:1"],
+                input=data, capture_output=True, timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            return 0, 0.0, 99
+        n = len(proc.stdout) // (w * h)
+        errors = len([l for l in proc.stderr.splitlines() if l.strip()])
+        if n == 0:
+            return 0, 0.0, errors
+        px = proc.stdout[(n - 1) * w * h:n * w * h]
+        mean = sum(px) / len(px)
+        std = (sum((p - mean) ** 2 for p in px) / len(px)) ** 0.5
+        return n, std, errors
+
+    def _calibrate(self, calib: list, codec: str, primes, des_subkeys) -> None:
+        """Find the decryption layout that turns the first keyframe into a picture."""
+        self._dec_calib_tries += 1
+        key_raw, key_nals, key_sei, h265 = calib[0]
+        variants = [{"none": True}] + [
+            {"base": b, "hdr": hd, "len": ln, "p": "dec"}
+            for b in (0, 1, 2) for hd in ("sei", 0) for ln in ("sei", "full")
+        ]
+
+        def name(v):
+            return "none" if v.get("none") else f"b{v['base']}/h{v['hdr']}/l{v['len']}"
+
+        results = []
+        for v in variants:
+            d = bytearray(key_raw)
+            self._decrypt(d, key_nals, key_sei, h265, v, primes, des_subkeys)
+            n, std, err = self._score(bytes(d), codec, 1)
+            results.append((v, n, std, err))
+        best = max(results, key=lambda r: (r[1] > 0 and r[2] > 4.0, -r[3], r[2]))
+        v_best = dict(best[0])
+        ok = best[1] > 0 and best[2] > 4.0
+
+        # P-frames: decrypt them too, or leave them alone?
+        p_note = ""
+        if ok and len(calib) > 1 and not v_best.get("none"):
+            p_res = {}
+            for pmode in ("dec", "none"):
+                vv = dict(v_best, p=pmode)
+                seq = bytearray()
+                for raw, nals, sei, hh in calib:
+                    d = bytearray(raw)
+                    self._decrypt(d, nals, sei, hh, vv, primes, des_subkeys)
+                    seq += d
+                p_res[pmode] = self._score(bytes(seq), codec, len(calib))
+            v_best["p"] = "none" if p_res["none"][2] < p_res["dec"][2] else "dec"
+            p_note = " P-frames: " + ", ".join(
+                f"{m}={r[0]}f/{r[2]}err" for m, r in p_res.items())
+
+        _LOGGER.info(
+            "Decryption calibration for %s (%s): %s -> %s%s",
+            self._device_uuid, codec,
+            " ".join(f"{name(v)}={n}f/sd{std:.0f}/{err}err" for v, n, std, err in results),
+            f"using {name(v_best)} p={v_best.get('p', '-')}" if ok else "no variant gave a picture, keeping the default",
+            p_note,
+        )
+        if ok:
+            self._dec_variant = v_best
+            self._dec_calibrated = True
+        elif self._dec_calib_tries >= 3:
+            self._dec_calibrated = True
+
+    # ------------------------------------------------------------------
     # Dual-lens detection
     # ------------------------------------------------------------------
 
@@ -1049,7 +1186,8 @@ class HomeVCoordinator:
         # frames of two lenses never get mixed into one stream.
         learn: list[tuple[bytes, bool, str]] | None = None if self._lens_checked else []
         learn_keys = 0
-        diag_left = 8
+        # Decryption calibration: first keyframe + 6 frames, raw copies
+        calib: list | None = None if self._dec_calibrated else []
 
         try:
             while getattr(self, "_stream_active", False):
@@ -1175,85 +1313,19 @@ class HomeVCoordinator:
                             learn = None
                         continue
 
-                    # Diagnostics: describe the first frames of each session
-                    diag = None
-                    if diag_left > 0 and (is_keyframe or diag_left < 6):
-                        diag_left -= 1
-                        bounds = [o for o, _, _, _ in nals] + [len(frame_data)]
-                        diag = {
-                            "nals": [f"{t}:{bounds[k + 1] - o}" for k, (o, _, t, _) in enumerate(nals)],
-                            "sei": None, "dec": None, "before": "", "after": "",
-                        }
-
-                    # DES decryption
-                    if do_decrypt and len(frame_data) > 0x10 and nals:
-                        sei_params = None
-                        frame_is_h265 = is_h265_frame or (codec == "hevc")
-                        nal_hdr_size = 2 if frame_is_h265 else 1
-                        sei_nal_type = 39 if frame_is_h265 else 6
-                        for nal_off, nal_sc, nal_t, _ in nals:
-                            if nal_t == sei_nal_type:
-                                sei_type_off = nal_off + nal_sc + nal_hdr_size
-                                if (sei_type_off < len(frame_data) and frame_data[sei_type_off] == 0xF0):
-                                    buf_start = sei_type_off
-                                    sei_payload_size = (
-                                        frame_data[buf_start + 1] if buf_start + 1 < len(frame_data) else 0
-                                    )
-                                    version_bytes = (
-                                        bytes(frame_data[buf_start + 2:buf_start + 4])
-                                        if buf_start + 4 <= len(frame_data) else b""
-                                    )
-                                    if (version_bytes == b"PT" and sei_payload_size >= 0x40
-                                            and buf_start + 0x40 <= len(frame_data)):
-                                        buf_3e = frame_data[buf_start + 0x3E]
-                                        dword_3a = struct.unpack(
-                                            "<I",
-                                            bytes(frame_data[buf_start + 0x3A:buf_start + 0x3E]),
-                                        )[0]
-                                        buf_3f = frame_data[buf_start + 0x3F]
-                                        sei_params = {
-                                            "header_size_idr": buf_3e * 8,
-                                            "header_size_non_idr": (dword_3a & 0x3F) << 3,
-                                            "extra_stride": (dword_3a >> 3) & 0xFFF8,
-                                            "total_enc_len": buf_3f << 6,
-                                        }
-                                        st["sei"] = sei_params
-                                if diag is not None:
-                                    diag["sei"] = bytes(frame_data[sei_type_off:sei_type_off + 6]).hex()
-                                break
-                        if sei_params is None:
-                            sei_params = st["sei"]
-                        if sei_params is not None:
-                            if frame_is_h265:
-                                slice_types = set(range(0, 22))
-                            else:
-                                slice_types = {1, 5}
-                            for nal_off, nal_sc, nal_t, _ in nals:
-                                if nal_t in slice_types:
-                                    is_idr = (nal_t == 5) if not frame_is_h265 else (nal_t in (19, 20))
-                                    header_size = (
-                                        sei_params["header_size_idr"] if is_idr
-                                        else sei_params["header_size_non_idr"]
-                                    )
-                                    nal_len = len(frame_data) - nal_off
-                                    total_length = min(sei_params["total_enc_len"], nal_len)
-                                    if diag is not None:
-                                        diag["before"] = bytes(frame_data[nal_off:nal_off + 20]).hex()
-                                    decrypt_slice_oneblock(
-                                        frame_data, nal_off, total_length, primes, des_subkeys,
-                                        header_size_raw=header_size,
-                                        extra_stride=sei_params["extra_stride"],
-                                    )
-                                    if diag is not None:
-                                        diag["after"] = bytes(frame_data[nal_off:nal_off + 20]).hex()
-                                        diag["dec"] = {"t": nal_t, "len": total_length, "hdr": header_size, **sei_params}
-                                    break
-                    if diag is not None:
-                        _LOGGER.info(
-                            "Frame diag lens %d key=%s conn=%d idx=%d frags=%d nals=%s sei=%s dec=%s before=%s after=%s",
-                            lens + 1, is_keyframe, frame.conn_id, frame.frame_index, frame.frag_total,
-                            diag["nals"], diag["sei"], diag["dec"], diag["before"], diag["after"],
-                        )
+                    # DES decryption (layout chosen by calibration, see _calibrate)
+                    frame_is_h265 = is_h265_frame or (codec == "hevc")
+                    raw_copy = bytes(frame_data) if calib is not None else b""
+                    sei_params = self._find_sei(frame_data, nals, frame_is_h265, st)
+                    if do_decrypt and sei_params is not None and len(frame_data) > 0x10:
+                        self._decrypt(frame_data, nals, sei_params, frame_is_h265,
+                                      self._dec_variant, primes, des_subkeys)
+                        if calib is not None and (calib or is_keyframe):
+                            calib.append((raw_copy, nals, sei_params, frame_is_h265))
+                            if len(calib) >= 7:
+                                self._calibrate(calib, "hevc" if frame_is_h265 else "h264",
+                                                primes, des_subkeys)
+                                calib = None
 
                     out = self._outputs[lens]
 
