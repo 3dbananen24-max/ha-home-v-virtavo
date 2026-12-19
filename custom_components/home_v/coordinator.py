@@ -8,12 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import select
 import socket
 import struct
 import subprocess
-import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -37,6 +35,7 @@ from .const import (
     SERVER_TAG_MGR_19001,
     SERVER_TAG_RELAY,
 )
+from .output import StreamOutput
 from .protocol import (
     Cmd,
     DebuFrame,
@@ -88,7 +87,6 @@ class HomeVCoordinator:
         self._motion_timeout = config.get(CONF_MOTION_TIMEOUT, DEFAULT_MOTION_TIMEOUT)
 
         # Shared state (thread-safe via GIL for simple reads/writes)
-        self._latest_image: bytes | None = None
         self._motion_detected = False
         self._motion_type: str = ""
         self._last_motion_time: float = 0.0
@@ -121,22 +119,16 @@ class HomeVCoordinator:
         self._motion_callbacks: list[Callable[[], None]] = []
         self._update_callbacks: list[Callable[[], None]] = []
 
-        # Stream server (MPEG-TS over TCP for HA stream / Frigate)
-        self._stream_port: int = 0
-        self._stream_server_sock: socket.socket | None = None
-        self._stream_clients: list[socket.socket] = []
-        self._stream_clients_lock = threading.Lock()
-        self._stream_accept_thread: threading.Thread | None = None
-
-        # ffmpeg muxer (H264/H265 + G.711 µ-law → MPEG-TS)
-        self._ffmpeg_proc: subprocess.Popen | None = None
-        self._ffmpeg_reader_thread: threading.Thread | None = None
-        self._audio_write_fd: int = -1
-
-        # Idle stream (static image → low-fps MPEG-TS when camera is sleeping)
-        self._idle_ffmpeg_proc: subprocess.Popen | None = None
-        self._idle_reader_thread: threading.Thread | None = None
-        self._idle_image_path: str | None = None
+        # One MPEG-TS output per lens (lens 2 only used by dual-lens cameras)
+        self._outputs: list[StreamOutput] = [
+            StreamOutput(self._device_uuid, 0),
+            StreamOutput(self._device_uuid, 1),
+        ]
+        # Dual-lens detection: header byte that tells the lenses apart
+        self._dual_lens = False
+        self._lens_pos: int | None = None
+        self._lens_values: list[int] = []
+        self._lens_checked = False  # lens check done once per HA run
 
     @property
     def available(self) -> bool:
@@ -144,7 +136,20 @@ class HomeVCoordinator:
 
     @property
     def latest_image(self) -> bytes | None:
-        return self._latest_image
+        return self._outputs[0].latest_image
+
+    def lens_image(self, lens: int) -> bytes | None:
+        """Latest JPEG snapshot of one lens."""
+        return self._outputs[lens].latest_image
+
+    def lens_stream_port(self, lens: int) -> int:
+        """TCP port of the MPEG-TS stream of one lens."""
+        return self._outputs[lens].port
+
+    @property
+    def dual_lens(self) -> bool:
+        """True once a second lens was found in the video data."""
+        return self._dual_lens
 
     @property
     def motion_detected(self) -> bool:
@@ -165,7 +170,7 @@ class HomeVCoordinator:
     @property
     def stream_port(self) -> int:
         """TCP port for the MPEG-TS stream server."""
-        return self._stream_port
+        return self._outputs[0].port
 
     @property
     def camera_awake(self) -> bool:
@@ -246,371 +251,14 @@ class HomeVCoordinator:
         for cb in self._update_callbacks:
             self.hass.loop.call_soon_threadsafe(cb)
 
-    # ------------------------------------------------------------------
-    # Stream server (MPEG-TS over TCP for HA stream / Frigate)
-    # ------------------------------------------------------------------
-
-    def _start_stream_server(self) -> None:
-        """Start TCP server to serve MPEG-TS stream to clients."""
-        try:
-            self._stream_server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._stream_server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._stream_server_sock.bind(("0.0.0.0", 0))
-            self._stream_port = self._stream_server_sock.getsockname()[1]
-            self._stream_server_sock.listen(5)
-            self._stream_server_sock.settimeout(2)
-            self._stream_accept_thread = threading.Thread(
-                target=self._accept_stream_clients, daemon=True
-            )
-            self._stream_accept_thread.start()
-            _LOGGER.info(
-                "Stream server started on port %d for %s",
-                self._stream_port, self._device_uuid,
-            )
-        except OSError as e:
-            _LOGGER.error("Failed to start stream server: %s", e)
-
-    def _stop_stream_server(self) -> None:
-        """Stop the TCP stream server and disconnect all clients."""
-        if self._stream_server_sock:
-            try:
-                self._stream_server_sock.close()
-            except OSError:
-                pass
-            self._stream_server_sock = None
-        if self._stream_accept_thread:
-            self._stream_accept_thread.join(timeout=5)
-            self._stream_accept_thread = None
-        with self._stream_clients_lock:
-            for c in self._stream_clients:
-                try:
-                    c.close()
-                except OSError:
-                    pass
-            self._stream_clients.clear()
-
-    def _accept_stream_clients(self) -> None:
-        """Accept loop for TCP stream clients (runs in thread)."""
-        while self._running and self._stream_server_sock:
-            try:
-                client, addr = self._stream_server_sock.accept()
-                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                client.settimeout(5)
-                with self._stream_clients_lock:
-                    self._stream_clients.append(client)
-                _LOGGER.debug("Stream client connected from %s", addr)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-
-    def _broadcast_stream(self, data: bytes) -> None:
-        """Send MPEG-TS data to all connected stream clients."""
-        with self._stream_clients_lock:
-            dead: list[socket.socket] = []
-            for client in self._stream_clients:
-                try:
-                    client.sendall(data)
-                except (BrokenPipeError, ConnectionError, OSError):
-                    dead.append(client)
-            for c in dead:
-                self._stream_clients.remove(c)
-                try:
-                    c.close()
-                except OSError:
-                    pass
-
-    # ------------------------------------------------------------------
-    # ffmpeg muxer (H264/H265 + G.711 µ-law → MPEG-TS)
-    # ------------------------------------------------------------------
-
-    def _start_ffmpeg_muxer(self, codec: str = "h264") -> None:
-        """Start ffmpeg to mux video + audio into MPEG-TS."""
-        if self._ffmpeg_proc is not None:
-            return
-
-        audio_r, audio_w = os.pipe()
-        os.set_blocking(audio_w, False)
-        self._audio_write_fd = audio_w
-        self._last_real_audio = 0.0
-        self._last_silence = time.monotonic()
-        ffmpeg_codec = "hevc" if codec == "hevc" else "h264"
-
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "warning",
-            # Video input (H264/H265 NALs from stdin)
-            "-fflags", "+discardcorrupt+nobuffer",
-            "-probesize", "32768",
-            "-analyzeduration", "500000",
-            "-thread_queue_size", "512",
-            "-f", ffmpeg_codec, "-i", "pipe:0",
-            # Audio input (G.711 µ-law from pipe)
-            # PTS computed from byte count (each byte = 1 sample at 8kHz)
-            "-thread_queue_size", "1024",
-            "-f", "mulaw", "-ar", "8000", "-ac", "1",
-            "-i", f"pipe:{audio_r}",
-            # Output: re-encode video with libx264 so SPS/PPS matches
-            # the idle stream (both libx264). This prevents H264 decode
-            # errors when go2rtc receives idle→live transitions on the
-            # same TCP connection.
-            "-map", "0:v", "-map", "1:a",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "zerolatency",
-            "-pix_fmt", "yuv420p",
-            "-r", "15",
-            "-g", "30",
-            "-crf", "23",
-            "-c:a", "aac", "-b:a", "64k",
-            "-max_delay", "0",
-            "-flush_packets", "1",
-            "-f", "mpegts",
-            "-mpegts_flags", "resend_headers",
-            "pipe:1",
-        ]
-
-        try:
-            self._ffmpeg_proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                pass_fds=(audio_r,),
-            )
-            os.close(audio_r)
-
-            # Send initial silence to prime the audio input so ffmpeg
-            # can start producing output without waiting for real audio.
-            # 2s of silence gives ffmpeg enough to properly interleave A/V.
-            silence = b"\xff" * 16000  # 2 seconds of 8kHz µ-law silence
-            try:
-                os.write(self._audio_write_fd, silence)
-            except OSError:
-                pass
-
-            # Start reader thread to broadcast ffmpeg output to TCP clients
-            self._ffmpeg_reader_thread = threading.Thread(
-                target=self._ffmpeg_stdout_reader, daemon=True
-            )
-            self._ffmpeg_reader_thread.start()
-            _LOGGER.debug("ffmpeg muxer started (codec=%s)", ffmpeg_codec)
-
-        except FileNotFoundError:
-            _LOGGER.error("ffmpeg not found — streaming will not work")
-            os.close(audio_r)
-            self._close_audio_fd()
-            self._ffmpeg_proc = None
-        except Exception as e:
-            _LOGGER.error("Failed to start ffmpeg muxer: %s", e)
-            os.close(audio_r)
-            self._close_audio_fd()
-            self._ffmpeg_proc = None
-
-    def _stop_ffmpeg_muxer(self) -> None:
-        """Stop the ffmpeg muxer and disconnect stream clients."""
-        if self._ffmpeg_proc:
-            try:
-                self._ffmpeg_proc.stdin.close()
-            except OSError:
-                pass
-            self._close_audio_fd()
-            try:
-                self._ffmpeg_proc.terminate()
-                self._ffmpeg_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self._ffmpeg_proc.kill()
-                    self._ffmpeg_proc.wait(timeout=2)
-                except Exception:
-                    pass
-            self._ffmpeg_proc = None
-
-        if self._ffmpeg_reader_thread:
-            self._ffmpeg_reader_thread.join(timeout=5)
-            self._ffmpeg_reader_thread = None
-
-    def _close_audio_fd(self) -> None:
-        """Close the audio write fd if open."""
-        if self._audio_write_fd >= 0:
-            try:
-                os.close(self._audio_write_fd)
-            except OSError:
-                pass
-            self._audio_write_fd = -1
-
-    def _ffmpeg_stdout_reader(self) -> None:
-        """Read MPEG-TS from ffmpeg stdout and broadcast to TCP clients."""
-        try:
-            while self._ffmpeg_proc and self._ffmpeg_proc.poll() is None:
-                data = self._ffmpeg_proc.stdout.read(32768)
-                if not data:
-                    break
-                self._broadcast_stream(data)
-        except Exception as e:
-            _LOGGER.debug("ffmpeg reader stopped: %s", e)
-
-    def _feed_silence_if_needed(self) -> None:
-        """Keep the audio input flowing when the camera sends no audio.
-
-        ffmpeg muxes video + audio; without audio packets it stalls,
-        stops reading video and the whole stream freezes. If no real
-        audio arrived for 1 s, write wall-clock-paced µ-law silence.
-        """
-        if self._audio_write_fd < 0:
-            return
-        now = time.monotonic()
-        if now - getattr(self, "_last_real_audio", 0.0) < 1.0:
-            self._last_silence = now
-            return
-        last = getattr(self, "_last_silence", 0.0) or now
-        n = int((now - last) * 8000)
-        if n <= 0:
-            return
-        self._last_silence = now
-        try:
-            os.write(self._audio_write_fd, b"\xff" * min(n, 16000))
-        except (BlockingIOError, BrokenPipeError, OSError):
-            pass
-
-    def _feed_video(self, data: bytes) -> None:
-        """Write video frame data (H264/H265 NALs) to ffmpeg stdin."""
-        self._feed_silence_if_needed()
-        if self._ffmpeg_proc and self._ffmpeg_proc.stdin:
-            try:
-                self._ffmpeg_proc.stdin.write(data)
-                self._ffmpeg_proc.stdin.flush()
-            except (BrokenPipeError, OSError):
-                pass
-
-    def _feed_audio(self, data: bytes) -> None:
-        """Write G.711 µ-law audio data to ffmpeg audio input."""
-        if self._audio_write_fd >= 0:
-            self._last_real_audio = time.monotonic()
-            try:
-                os.write(self._audio_write_fd, data)
-            except (BlockingIOError, BrokenPipeError, OSError):
-                pass
-
-    # ------------------------------------------------------------------
-    # Idle stream (static snapshot → low-fps MPEG-TS when camera sleeps)
-    # ------------------------------------------------------------------
-
-    def _start_idle_stream(self) -> None:
-        """Start low-fps MPEG-TS stream for Frigate continuity.
-
-        Uses the latest camera snapshot if available, otherwise generates
-        a black frame. Runs at 5 fps with periodic MPEG-TS header resends
-        so Frigate can always detect valid video.
-        """
-        if self._idle_ffmpeg_proc is not None:
-            return
-
-        # Prepare video input (snapshot or generated black frame)
-        input_args: list[str] = []
-        if self._latest_image:
-            self._idle_image_path = os.path.join(
-                tempfile.gettempdir(), f"home_v_idle_{self._device_uuid}.jpg"
-            )
-            try:
-                with open(self._idle_image_path, "wb") as f:
-                    f.write(self._latest_image)
-                input_args = ["-re", "-loop", "1", "-framerate", "15", "-i", self._idle_image_path]
-            except OSError as e:
-                _LOGGER.warning("Failed to write idle image: %s — using black frame", e)
-                self._idle_image_path = None
-
-        if not input_args:
-            # No snapshot yet — generate a solid black frame
-            input_args = [
-                "-re", "-f", "lavfi",
-                "-i", "color=c=black:s=640x360:r=15,format=yuv420p",
-            ]
-
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "warning",
-            *input_args,
-            # Generate silent audio so MPEG-TS has both tracks (matches live stream)
-            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "zerolatency",
-            "-pix_fmt", "yuv420p",
-            "-r", "15",
-            "-g", "30",
-            "-b:v", "200k",
-            "-c:a", "aac", "-b:a", "32k",
-            "-shortest",
-            "-fflags", "+genpts",
-            "-max_delay", "0",
-            "-flush_packets", "1",
-            "-f", "mpegts",
-            "-mpegts_flags", "resend_headers",
-            "pipe:1",
-        ]
-
-        try:
-            self._idle_ffmpeg_proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            self._idle_reader_thread = threading.Thread(
-                target=self._idle_ffmpeg_reader, daemon=True
-            )
-            self._idle_reader_thread.start()
-            _LOGGER.debug("Idle stream started for %s", self._device_uuid)
-        except FileNotFoundError:
-            _LOGGER.error("ffmpeg not found — idle stream will not work")
-            self._idle_ffmpeg_proc = None
-        except Exception as e:
-            _LOGGER.error("Failed to start idle stream: %s", e)
-            self._idle_ffmpeg_proc = None
-
-    def _stop_idle_stream(self) -> None:
-        """Stop the idle stream."""
-        if self._idle_ffmpeg_proc:
-            try:
-                self._idle_ffmpeg_proc.terminate()
-                self._idle_ffmpeg_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self._idle_ffmpeg_proc.kill()
-                    self._idle_ffmpeg_proc.wait(timeout=2)
-                except Exception:
-                    pass
-            self._idle_ffmpeg_proc = None
-
-        if self._idle_reader_thread:
-            self._idle_reader_thread.join(timeout=5)
-            self._idle_reader_thread = None
-
-        if self._idle_image_path:
-            try:
-                os.unlink(self._idle_image_path)
-            except OSError:
-                pass
-            self._idle_image_path = None
-
-    def _idle_ffmpeg_reader(self) -> None:
-        """Read MPEG-TS from idle ffmpeg and broadcast to TCP clients."""
-        try:
-            while self._idle_ffmpeg_proc and self._idle_ffmpeg_proc.poll() is None:
-                data = self._idle_ffmpeg_proc.stdout.read(32768)
-                if not data:
-                    break
-                self._broadcast_stream(data)
-        except Exception as e:
-            _LOGGER.debug("Idle stream reader stopped: %s", e)
-
     async def async_start(self) -> None:
         """Start the background watch loop."""
         if self._running:
             return
         self._running = True
-        self._start_stream_server()
         # Start idle stream immediately so Frigate always has a valid signal
-        self._start_idle_stream()
+        self._outputs[0].start(idle=True)
+        self._outputs[1].start(idle=False)
         self._thread = threading.Thread(
             target=self._watch_loop, name=f"home_v_{self._device_uuid}", daemon=True
         )
@@ -620,9 +268,8 @@ class HomeVCoordinator:
     async def async_stop(self) -> None:
         """Stop the background watch loop."""
         self._running = False
-        self._stop_idle_stream()
-        self._stop_ffmpeg_muxer()
-        self._stop_stream_server()
+        for out in self._outputs:
+            out.stop()
         if self._thread:
             self._thread.join(timeout=15)
             self._thread = None
@@ -758,6 +405,7 @@ class HomeVCoordinator:
 
         last_relay_rx = time.time()
         relay_reconnect_count = 0
+        last_always_on_wake = 0.0
 
         def _send_p2p_setup() -> dict:
             nonlocal p2p
@@ -873,8 +521,11 @@ class HomeVCoordinator:
                 data_sock = None
             # Stop live muxer, start idle stream on the same connection.
             # Both use libx264 with matching settings so no SPS/PPS mismatch.
-            self._stop_ffmpeg_muxer()
-            self._start_idle_stream()
+            self._outputs[0].go_idle()
+            if self._dual_lens:
+                self._outputs[1].go_idle()
+            else:
+                self._outputs[1].stop_muxer()
             watch_state = self._W_IDLE
             self._camera_awake = False
             if initial_grab:
@@ -990,11 +641,33 @@ class HomeVCoordinator:
                     elif watch_state == self._W_STREAMING:
                         pass  # extend deadline only
 
+                # Watchdog: the UDP worker ended (no data from the camera) or the
+                # live video stalled. Without this the coordinator stayed in
+                # STREAMING forever (always-on kept extending the deadline),
+                # the live muxer got no input and the camera showed no image.
+                if watch_state == self._W_STREAMING:
+                    worker_dead = stream_thread is not None and not stream_thread.is_alive()
+                    out0 = self._outputs[0]
+                    stalled = out0.live and time.monotonic() - out0.last_video_time > 20
+                    if worker_dead or stalled:
+                        _LOGGER.warning(
+                            "Video from %s %s — restarting the stream",
+                            self._device_uuid,
+                            "stopped (no data)" if worker_dead else "stalled for 20 s",
+                        )
+                        _end_streaming()
+                        self._camera_awake = False
+                        self._fire_update()
+                        last_always_on_wake = now
+
                 # Always-on: keep the stream alive / re-wake when idle
+                # (at most every 10 s, so a camera that does not answer is not hammered)
                 if self._always_on and not initial_grab:
                     if watch_state == self._W_STREAMING:
                         motion_deadline = max(motion_deadline, now + 60)
-                    elif watch_state == self._W_IDLE and not self._wake_event.is_set():
+                    elif (watch_state == self._W_IDLE and not self._wake_event.is_set()
+                          and now - last_always_on_wake >= 10):
+                        last_always_on_wake = now
                         self._wake_event.set()
 
                 # Streaming timeout
@@ -1259,7 +932,8 @@ class HomeVCoordinator:
         finally:
             # Cleanup
             self._stream_active = False
-            self._stop_ffmpeg_muxer()
+            for out in self._outputs:
+                out.stop_muxer()
             with stream_active_lock:
                 stream_active = False
             if stream_thread:
@@ -1283,6 +957,73 @@ class HomeVCoordinator:
         pass
 
     # ------------------------------------------------------------------
+    # Dual-lens detection
+    # ------------------------------------------------------------------
+
+    # Offsets in the DEBU header that may tell two lenses apart:
+    # conn_id (8-11) and the three bytes after the frame type (13-15).
+    _LENS_CANDIDATE_POS = (8, 9, 10, 11, 13, 14, 15)
+    _LENS_LEARN_FRAMES = 60
+    _LENS_LEARN_MAX = 200
+
+    def _lens_of(self, hdr: bytes) -> int:
+        """Return the lens (0 or 1) a frame belongs to."""
+        if not self._dual_lens or self._lens_pos is None:
+            return 0
+        try:
+            return self._lens_values.index(hdr[self._lens_pos])
+        except ValueError:
+            return 0
+
+    def _learn_lens(self, samples: list[tuple[bytes, bool, str]]) -> None:
+        """Find the header byte that separates two lenses.
+
+        samples: (header bytes 0-15, is_keyframe, parameter-set id) per frame.
+        A byte qualifies when it takes exactly two values, each value has
+        keyframes of its own and a fair share of the frames.
+        """
+        total = len(samples)
+        summary = []
+        found: tuple[int, list[int]] | None = None
+        for pos in self._LENS_CANDIDATE_POS:
+            counts: dict[int, int] = {}
+            keys: dict[int, int] = {}
+            order: list[int] = []
+            for hdr, is_key, _ in samples:
+                v = hdr[pos]
+                if v not in counts:
+                    order.append(v)
+                counts[v] = counts.get(v, 0) + 1
+                keys[v] = keys.get(v, 0) + (1 if is_key else 0)
+            summary.append(
+                f"b{pos}=" + ",".join(f"{v:02x}:{counts[v]}/{keys[v]}k" for v in order[:4])
+                + ("…" if len(order) > 4 else "")
+            )
+            if (found is None and len(order) == 2
+                    and all(counts[v] >= total * 0.1 and keys[v] >= 1 for v in order)):
+                found = (pos, order)
+        self._lens_checked = True
+        param_sets = sorted({ps for _, _, ps in samples if ps})
+        _LOGGER.info(
+            "Lens check for %s over %d frames: %s; parameter sets: %s",
+            self._device_uuid, total, " ".join(summary), param_sets or "none",
+        )
+        if found:
+            self._lens_pos, self._lens_values = found
+            self._dual_lens = True
+            _LOGGER.info(
+                "Dual-lens camera detected for %s (header byte %d: %s) — lens 2 gets its own camera entity",
+                self._device_uuid, found[0], [f"{v:02x}" for v in found[1]],
+            )
+            self._fire_update()
+        elif len(param_sets) >= 2:
+            _LOGGER.warning(
+                "%s sends %d different video parameter sets (maybe two lenses), "
+                "but no header byte separates them — please report the 'Lens check' line",
+                self._device_uuid, len(param_sets),
+            )
+
+    # ------------------------------------------------------------------
     # UDP video worker (runs in separate thread during streaming)
     # ------------------------------------------------------------------
 
@@ -1292,18 +1033,22 @@ class HomeVCoordinator:
         stream_active_lock, relay_sock,
         do_decrypt, primes, des_subkeys,
     ):
-        """Receive UDP video frames, decode keyframes to JPEG snapshots."""
-        frame_groups: dict[int, dict[int, DebuFrame]] = defaultdict(dict)
+        """Receive UDP video frames, split them per lens, feed muxers and snapshots."""
+        frame_groups: dict[tuple[int, int], dict[int, DebuFrame]] = defaultdict(dict)
         audio_frame_groups: dict[int, dict[int, DebuFrame]] = defaultdict(dict)
         total_frames = 0
         no_data_count = 0
-        got_keyframe = False
-        detected_codec = self._detected_codec
-        cached_sei_params = None
 
-        # Buffer for accumulating frame data to feed to ffmpeg
-        keyframe_data = bytearray()
-        snap_frames = 0
+        # Per-lens state
+        lens_state = [
+            {"got_key": False, "codec": self._detected_codec, "sei": None,
+             "snap": bytearray(), "snap_frames": 0, "frames": 0}
+            for _ in self._outputs
+        ]
+        # Lens check once per HA run; video is held back until it is done so
+        # frames of two lenses never get mixed into one stream.
+        learn: list[tuple[bytes, bool, str]] | None = None if self._lens_checked else []
+        learn_keys = 0
 
         try:
             while getattr(self, "_stream_active", False):
@@ -1339,7 +1084,7 @@ class HomeVCoordinator:
                     if not frame:
                         continue
 
-                    # Handle audio frames separately
+                    # Audio goes to the first lens
                     if frame.frame_type == FRAME_TYPE_AUDIO:
                         audio_frame_groups[frame.frame_index][frame.frag_index] = frame
                         a_frags = audio_frame_groups[frame.frame_index]
@@ -1349,13 +1094,21 @@ class HomeVCoordinator:
                                 if afi in a_frags:
                                     audio_data.extend(a_frags[afi].payload)
                             del audio_frame_groups[frame.frame_index]
-                            self._feed_audio(bytes(audio_data))
+                            self._outputs[0].feed_audio(bytes(audio_data))
+                        if len(audio_frame_groups) > 100:
+                            audio_frame_groups.clear()
                         continue
 
-                    frame_groups[frame.frame_index][frame.frag_index] = frame
-                    frags = frame_groups[frame.frame_index]
+                    gkey = (frame.conn_id, frame.frame_index)
+                    frame_groups[gkey][frame.frag_index] = frame
+                    frags = frame_groups[gkey]
                     if len(frags) < frame.frag_total:
+                        if len(frame_groups) > 200:
+                            # Drop incomplete frames that will never finish
+                            for k in list(frame_groups)[:100]:
+                                del frame_groups[k]
                         continue
+                    del frame_groups[gkey]
 
                     # Reassemble
                     frame_data = bytearray()
@@ -1363,43 +1116,68 @@ class HomeVCoordinator:
                         if fi in frags:
                             frame_data.extend(frags[fi].payload)
 
-                    # Parse NALs
-                    nals = []
-                    is_keyframe = False
-                    is_h265_frame = False
+                    hdr = b"\x00" * 8 + struct.pack("<I", frame.conn_id) + frame.frame_type_raw
+                    lens = self._lens_of(hdr)
+                    st = lens_state[lens]
+                    codec = st["codec"]
+
+                    # Find NAL units. The codec is decided once per frame: an
+                    # H.265 parameter set starts with 0x40/0x42/0x44 + 0x01.
+                    # (Before, H.264 P-slices (0x41) were taken for H.265 VPS,
+                    # so every P-frame counted as an H.265 keyframe: snapshots
+                    # never formed and decryption used the wrong NAL layout.)
+                    starts = []
                     j = 0
-                    while j < len(frame_data) - 5:
-                        sc_len = 0
+                    n_data = len(frame_data)
+                    while j < n_data - 5:
                         if frame_data[j:j + 4] == b"\x00\x00\x00\x01":
-                            sc_len = 4
+                            starts.append((j, 4))
+                            j += 5
                         elif frame_data[j:j + 3] == b"\x00\x00\x01":
-                            sc_len = 3
-                        if sc_len > 0:
-                            nal_byte = frame_data[j + sc_len]
-                            h265_type = (nal_byte >> 1) & 0x3F
-                            h264_type = nal_byte & 0x1F
-                            if h265_type in (32, 33, 34):
-                                is_h265_frame = True
-                                is_keyframe = True
-                                nals.append((j, sc_len, h265_type, True))
-                            elif is_h265_frame or (detected_codec == "hevc"):
-                                nals.append((j, sc_len, h265_type, True))
-                                if h265_type in (19, 20):
-                                    is_keyframe = True
-                            else:
-                                nals.append((j, sc_len, h264_type, False))
-                                if h264_type in (7, 8):
-                                    is_keyframe = True
-                                elif h264_type == 5:
-                                    is_keyframe = True
-                            j += sc_len + 1
+                            starts.append((j, 3))
+                            j += 4
                         else:
                             j += 1
+                    if codec:
+                        is_h265_frame = codec == "hevc"
+                    elif starts:
+                        o0, sc0 = starts[0]
+                        is_h265_frame = (frame_data[o0 + sc0] in (0x40, 0x42, 0x44)
+                                         and frame_data[o0 + sc0 + 1] == 0x01)
+                    else:
+                        is_h265_frame = False
+                    nals = []
+                    is_keyframe = False
+                    param_set = ""
+                    for nal_off, sc_len in starts:
+                        nal_byte = frame_data[nal_off + sc_len]
+                        if is_h265_frame:
+                            nal_t = (nal_byte >> 1) & 0x3F
+                            if nal_t in (19, 20, 21, 32, 33, 34):
+                                is_keyframe = True
+                            if nal_t == 33 and not param_set:
+                                param_set = "hevc:" + bytes(frame_data[nal_off + sc_len:nal_off + sc_len + 20]).hex()
+                        else:
+                            nal_t = nal_byte & 0x1F
+                            if nal_t in (5, 7, 8):
+                                is_keyframe = True
+                            if nal_t == 7 and not param_set:
+                                param_set = "h264:" + bytes(frame_data[nal_off + sc_len:nal_off + sc_len + 12]).hex()
+                        nals.append((nal_off, sc_len, nal_t, is_h265_frame))
+
+                    # Learn which header byte (if any) separates two lenses
+                    if learn is not None:
+                        learn.append((hdr, is_keyframe, param_set))
+                        learn_keys += 1 if is_keyframe else 0
+                        if (len(learn) >= self._LENS_LEARN_FRAMES and learn_keys >= 3) or len(learn) >= self._LENS_LEARN_MAX:
+                            self._learn_lens(learn)
+                            learn = None
+                        continue
 
                     # DES decryption
                     if do_decrypt and len(frame_data) > 0x10 and nals:
                         sei_params = None
-                        frame_is_h265 = is_h265_frame or (detected_codec == "hevc")
+                        frame_is_h265 = is_h265_frame or (codec == "hevc")
                         nal_hdr_size = 2 if frame_is_h265 else 1
                         sei_nal_type = 39 if frame_is_h265 else 6
                         for nal_off, nal_sc, nal_t, _ in nals:
@@ -1428,10 +1206,10 @@ class HomeVCoordinator:
                                             "extra_stride": (dword_3a >> 3) & 0xFFF8,
                                             "total_enc_len": buf_3f << 6,
                                         }
-                                        cached_sei_params = sei_params
+                                        st["sei"] = sei_params
                                 break
                         if sei_params is None:
-                            sei_params = cached_sei_params
+                            sei_params = st["sei"]
                         if sei_params is not None:
                             if frame_is_h265:
                                 slice_types = set(range(0, 22))
@@ -1453,43 +1231,41 @@ class HomeVCoordinator:
                                     )
                                     break
 
-                    # Codec detection + switchover from idle to live
-                    if is_keyframe and not got_keyframe:
-                        got_keyframe = True
-                        if detected_codec is None:
-                            detected_codec = "hevc" if is_h265_frame else "h264"
-                            self._detected_codec = detected_codec
-                        # Stop idle stream and start live muxer on same connection.
-                        # Both use libx264 so SPS/PPS is compatible — no decode errors.
-                        self._stop_idle_stream()
-                        self._start_ffmpeg_muxer(detected_codec)
+                    out = self._outputs[lens]
 
-                    if not got_keyframe:
-                        del frame_groups[frame.frame_index]
+                    # Codec detection + switch from idle to live (per lens)
+                    if is_keyframe and not st["got_key"]:
+                        st["got_key"] = True
+                        if codec is None:
+                            codec = "hevc" if is_h265_frame else "h264"
+                            st["codec"] = codec
+                            if lens == 0:
+                                self._detected_codec = codec
+                        out.start_muxer(codec)
+                        _LOGGER.debug("First keyframe on lens %d (%s)", lens + 1, codec)
+
+                    if not st["got_key"]:
                         continue
 
                     total_frames += 1
+                    st["frames"] += 1
+                    out.feed_video(bytes(frame_data))
 
-                    # Feed video frame to ffmpeg muxer for streaming
-                    self._feed_video(bytes(frame_data))
-
-                    # Snapshot: collect a keyframe plus a few following frames
+                    # Snapshot: a keyframe plus a few following frames
                     # (a lone HEVC keyframe often can't be decoded on its own)
                     if is_keyframe:
-                        keyframe_data = bytearray(frame_data)
-                        snap_frames = 1
-                    elif keyframe_data:
-                        keyframe_data += frame_data
-                        snap_frames += 1
-                    if keyframe_data and (snap_frames >= 8 or self._latest_image is None and snap_frames >= 3):
-                        jpeg = self._h264_to_jpeg(bytes(keyframe_data), detected_codec)
-                        keyframe_data = bytearray()
+                        st["snap"] = bytearray(frame_data)
+                        st["snap_frames"] = 1
+                    elif st["snap"]:
+                        st["snap"] += frame_data
+                        st["snap_frames"] += 1
+                    if st["snap"] and (st["snap_frames"] >= 8 or out.latest_image is None and st["snap_frames"] >= 3):
+                        jpeg = self._h264_to_jpeg(bytes(st["snap"]), codec)
+                        st["snap"] = bytearray()
                         if jpeg:
-                            self._latest_image = jpeg
-                            _LOGGER.debug("Snapshot updated (%d bytes)", len(jpeg))
+                            out.latest_image = jpeg
+                            _LOGGER.debug("Snapshot lens %d updated (%d bytes)", lens + 1, len(jpeg))
                             self._fire_update()
-
-                    del frame_groups[frame.frame_index]
 
                 elif cmd in (Cmd.RELAY_DATA_ACK, Cmd.RELAY_DATA_READY):
                     data_sock.sendto(probe_pkt, (data_host, data_port))
@@ -1501,4 +1277,9 @@ class HomeVCoordinator:
         except Exception as e:
             _LOGGER.error("UDP stream error: %s", e)
         finally:
-            _LOGGER.debug("UDP worker done: %d frames", total_frames)
+            if learn and len(learn) >= 30:
+                self._learn_lens(learn)
+            _LOGGER.debug(
+                "UDP worker done: %d frames (lens 1: %d, lens 2: %d)",
+                total_frames, lens_state[0]["frames"], lens_state[1]["frames"],
+            )

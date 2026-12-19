@@ -36,7 +36,8 @@ async def async_setup_entry(
 ) -> None:
     """Set up Home V camera from a config entry."""
     coordinator: HomeVCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([HomeVCamera(coordinator, entry)])
+    # Lens 2 is only available once a dual-lens camera was detected
+    async_add_entities([HomeVCamera(coordinator, entry, 0), HomeVCamera(coordinator, entry, 1)])
 
 
 class HomeVCamera(Camera):
@@ -46,17 +47,22 @@ class HomeVCamera(Camera):
     _attr_name = "Camera"
     _attr_supported_features = CameraEntityFeature.STREAM
 
-    def __init__(self, coordinator: HomeVCoordinator, entry: ConfigEntry) -> None:
-        """Initialize the camera."""
+    def __init__(self, coordinator: HomeVCoordinator, entry: ConfigEntry, lens: int = 0) -> None:
+        """Initialize the camera (lens 0 = main lens, lens 1 = second lens)."""
         super().__init__()
         self._coordinator = coordinator
         self._entry = entry
-        self._attr_unique_id = f"{coordinator.device_uuid}_camera"
+        self._lens = lens
+        if lens == 0:
+            self._attr_unique_id = f"{coordinator.device_uuid}_camera"
+        else:
+            self._attr_unique_id = f"{coordinator.device_uuid}_camera_lens{lens + 1}"
+            self._attr_name = f"Linse {lens + 1}"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, coordinator.device_uuid)},
             "name": f"Virtavo {coordinator.device_uuid}",
             "manufacturer": "Virtavo / Home V",
-            "model": "ipc365 Battery Camera",
+            "model": "ipc365 Camera",
         }
         self._unsub_update: Any = None
         self._last_grab: float = 0.0
@@ -81,6 +87,8 @@ class HomeVCamera(Camera):
     @property
     def available(self) -> bool:
         """Return True if the camera is available."""
+        if self._lens > 0 and not self._coordinator.dual_lens:
+            return False
         return self._coordinator.available
 
     @property
@@ -90,7 +98,7 @@ class HomeVCamera(Camera):
 
     async def stream_source(self) -> str | None:
         """Return MPEG-TS stream URL for HA stream / Frigate."""
-        port = self._coordinator.stream_port
+        port = self._coordinator.lens_stream_port(self._lens)
         if not port:
             return None
         # Use hostname so Docker DNS resolves it from other containers
@@ -110,13 +118,13 @@ class HomeVCamera(Camera):
         Falls back to grabbing a frame from the local MPEG-TS stream
         (always H264 from our own muxer) when no snapshot is available.
         """
-        image = self._coordinator.latest_image
+        image = self._coordinator.lens_image(self._lens)
         if image:
             return image
         now = time.monotonic()
         if self._last_grab and now - self._last_grab < 5 and self._last_grab_image:
             return self._last_grab_image
-        port = self._coordinator.stream_port
+        port = self._coordinator.lens_stream_port(self._lens)
         if not port:
             return None
         self._last_grab = now
@@ -134,7 +142,7 @@ class HomeVCamera(Camera):
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
-                _LOGGER.warning("Snapshot from stream timed out")
+                _LOGGER.debug("Snapshot from stream (lens %d) timed out", self._lens + 1)
                 return self._last_grab_image
             if out:
                 self._last_grab_image = out
@@ -152,4 +160,6 @@ class HomeVCamera(Camera):
             attrs["motion_type"] = self._coordinator.motion_type
         if self._coordinator.device_id:
             attrs["device_id"] = self._coordinator.device_id
+        attrs["lens"] = self._lens + 1
+        attrs["dual_lens"] = self._coordinator.dual_lens
         return attrs

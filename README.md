@@ -4,6 +4,15 @@
 > Änderungen: Standbild funktioniert auch bei H.265-Kameras (aus mehreren Frames gebaut),
 > neuer Schalter **Dauerstream** für Kameras mit Netzteil (Video läuft dauerhaft statt nur bei Bewegung),
 > Fehler bei der Standbild-Umwandlung werden geloggt.
+>
+> **0.3.0:**
+> - **Kameras mit Netzteil:** Bricht der Videostrom ab oder hängt er, verbindet sich die Integration selbst neu.
+>   Vorher blieb sie mit „Dauerstream“ für immer auf „wach“, und es kam kein Bild mehr.
+> - **Zwei Linsen:** Die Integration erkennt selbst, ob die Kamera zwei Linsen hat.
+>   Linse 2 bekommt dann eine eigene Kamera-Entität „Linse 2“ mit eigenem Stream und Standbild.
+>   Im Log steht dazu eine Zeile „Lens check …“.
+> - **H.264-Kameras:** Normale Bilder wurden für H.265-Schlüsselbilder gehalten.
+>   Dadurch klappten Entschlüsselung und Standbild nicht. Das ist behoben.
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)

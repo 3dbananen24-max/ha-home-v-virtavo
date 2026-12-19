@@ -50,7 +50,7 @@ class HomeVBatterySensor(SensorEntity):
             "identifiers": {(DOMAIN, coordinator.device_uuid)},
             "name": f"Virtavo {coordinator.device_uuid}",
             "manufacturer": "Virtavo / Home V",
-            "model": "ipc365 Battery Camera",
+            "model": "ipc365 Camera",
         }
         self._unsub_update: Any = None
 
